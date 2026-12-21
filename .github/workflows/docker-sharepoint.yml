@@ -1,0 +1,144 @@
+name: Publish SharePoint App and UI to Docker Hub
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-sharepoint
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      commit_id: ${{ steps.source.outputs.commit_id }}
+      version: ${{ steps.source.outputs.version }}
+      build_time: ${{ steps.source.outputs.build_time }}
+    steps:
+      - name: Check Docker Hub credentials before building
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/heads/pr/sharepoint-datasource
+          persist-credentials: false
+
+      # GITHUB_SHA belongs to the workflow on main. Pin all builds to the
+      # same SharePoint commit even if the branch moves during this run.
+      - name: Resolve SharePoint revision and version
+        id: source
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "commit_id=${sha:0:7}" >> "$GITHUB_OUTPUT"
+          echo "version=$(tr -d '\r\n' < VERSION)" >> "$GITHUB_OUTPUT"
+          echo "build_time=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "$GITHUB_OUTPUT"
+          echo "Building [pr/sharepoint-datasource at $sha]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$sha)" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: prepare
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+        image: [app, ui]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - image: app
+            context: .
+            file: docker/Dockerfile.app
+            args: |
+              VERSION_ARG=${{ needs.prepare.outputs.version }}
+              COMMIT_ID_ARG=${{ needs.prepare.outputs.commit_id }}
+              BUILD_TIME_ARG=${{ needs.prepare.outputs.build_time }}
+              WITH_ANYDOC=1
+          - image: ui
+            context: ./frontend
+            file: frontend/Dockerfile
+            args: |
+              VITE_FRONTEND_COMMIT=${{ needs.prepare.outputs.commit_id }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/${{ matrix.arch }}
+          build-args: ${{ matrix.args }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+          outputs: type=image,name=${{ secrets.DOCKERHUB_USERNAME }}/weknora-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=sharepoint-${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=sharepoint-${{ matrix.image }}-${{ matrix.arch }},mode=max
+
+      - name: Save digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$DIGEST" > "$RUNNER_TEMP/${{ matrix.arch }}.digest"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  # Only update the public tags after all four builds have succeeded.
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: [app, ui]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publish multi-platform image and verify anonymous access
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/weknora-${{ matrix.image }}
+          COMMIT_ID: ${{ needs.prepare.outputs.commit_id }}
+        run: |
+          docker buildx imagetools create \
+            -t "$IMAGE:sharepoint" -t "$IMAGE:sha-$COMMIT_ID" \
+            "$IMAGE@$(cat amd64.digest)" "$IMAGE@$(cat arm64.digest)"
+          docker --config "$(mktemp -d)" manifest inspect "$IMAGE:sharepoint" |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | unique == ["amd64", "arm64"]'
+          printf 'Published weknora-%s with tags `sharepoint` and `sha-%s`.\n' '${{ matrix.image }}' "$COMMIT_ID" >> "$GITHUB_STEP_SUMMARY"
